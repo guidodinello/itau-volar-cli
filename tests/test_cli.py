@@ -36,6 +36,7 @@ def database(tmp_path, monkeypatch):
             ),
             Product(source=Source.TIENDA, id=2, name="Parlante JBL Go", currency="U$S", price=49.0),
         ],
+        at=datetime(2026, 11, 20, 14, 30, tzinfo=UTC),
     )
     connection.close()
 
@@ -61,6 +62,7 @@ def test_search_json_prints_the_matching_products_as_data(database, capsys):
             "seller": None,
             "condition": None,
             "url": "https://example.test/1",
+            "last_seen": "2026-11-20T14:30:00+00:00",
         }
     ]
 
@@ -71,6 +73,14 @@ def test_search_matches_words_ignoring_accents_and_case(database, capsys):
     out = capsys.readouterr().out
     assert "Auriculares JBL Tune" in out
     assert "Parlante" not in out
+
+
+def test_search_shows_the_day_each_product_was_last_seen(database, capsys):
+    cli.main(["search", "auriculares"])
+
+    header, row = capsys.readouterr().out.splitlines()[:2]
+    assert header.split()[-1] == "last_seen"
+    assert row.split()[-1] == "2026-11-20"
 
 
 def test_show_json_prints_the_product_detail_as_data(web, capsys):

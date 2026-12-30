@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Logging goes through the shared `logger` package, still on stderr.
 - `volar sync` stores a source only if it read the whole list the site announced; otherwise it
   stores nothing for it and exits 1. An empty list is refused too.
+- `volar search` shows `last_seen`.
 - `volar changes ml` never reports "gone", and reports "new" only if no earlier import of that
   search had the product.
 

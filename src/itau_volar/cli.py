@@ -40,10 +40,10 @@ _BLOCKED_HINT = (
 
 _TABLE_COLUMNS = """source, id, name, currency AS cur, price, miles,
     price_with_miles AS cash_left, CASE WHEN in_stock THEN '' ELSE 'out' END AS stock, badges,
-    seller"""
+    seller, date(last_seen) AS last_seen"""
 _JSON_COLUMNS = (
     "source, id, name, category, currency, price, miles, price_with_miles, in_stock, badges, "
-    "seller, condition, url"
+    "seller, condition, url, last_seen"
 )
 
 

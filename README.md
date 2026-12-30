@@ -25,7 +25,10 @@ uv run volar sql "SELECT name, price FROM products WHERE source = 'tienda' ORDER
 uv run volar import ml ~/.firefox-mcp/output/page-text-*.txt   # Mercado Libre pages, see below
 ```
 
-`search` and `show` take `--json` for structured output. Exit codes: `0` ok, `1` error (network, HTTP error, unreadable or incomplete answer, database),
+`search` and `show` take `--json` for structured output. `search` includes `last_seen`: a product
+with an old date was not in the latest runs, so its price and stock may be out of date.
+
+Exit codes: `0` ok, `1` error (network, HTTP error, unreadable or incomplete answer, database),
 `3` the site refused or challenged the request.
 
 The database lives at `~/.local/share/itau-volar/volar.db` (override with `VOLAR_DB`).
