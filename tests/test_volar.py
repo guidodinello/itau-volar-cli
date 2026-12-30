@@ -2,6 +2,8 @@ import json
 
 from itau_volar import volar
 
+from .pages import catalog, volar_product
+
 
 def test_parse_catalog_maps_miles_category_stock_and_link():
     body = json.dumps(
@@ -47,8 +49,8 @@ def test_fetch_catalog_sends_only_the_fields_the_server_accepts():
 
     def post_json(url, body):
         sent.append((url, body))
-        return json.dumps({"products": []})
+        return catalog(volar_product(1))
 
-    assert volar.fetch_catalog(post_json) == []
+    assert [item.id for item in volar.fetch_catalog(post_json)] == [1]
     expected_body = {"orderBy": "miles", "order": "asc", "channelName": "VOLAR"}
     assert sent == [(volar.SEARCH_URL, expected_body)]

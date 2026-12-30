@@ -25,12 +25,28 @@ uv run volar sql "SELECT name, price FROM products WHERE source = 'tienda' ORDER
 uv run volar import ml ~/.firefox-mcp/output/page-text-*.txt   # Mercado Libre pages, see below
 ```
 
-`search` and `show` take `--json` for structured output. Exit codes: `0` ok, `1` error
-(network, changed page layout, database), `3` the site refused or challenged the request.
+`search` and `show` take `--json` for structured output. Exit codes: `0` ok, `1` error (network, HTTP error, unreadable or incomplete answer, database),
+`3` the site refused or challenged the request.
 
 The database lives at `~/.local/share/itau-volar/volar.db` (override with `VOLAR_DB`).
 Tables: `products` (current state), `runs`, `observations` (one row per product per sync).
 `search` and `sql` match accents loosely through the `fold()` SQL function.
+
+## When a sync is refused
+
+A sync stores a source only if it read all of it, because `changes` reports whatever is missing
+as gone. When it can't, it stores nothing for that source and says why:
+
+| Message | Exit | What to do |
+| --- | --- | --- |
+| `tienda: incomplete: read 549 of 550 products; that source stored nothing. Run the sync again.` | 1 | Run it again: the store probably changed during the walk. If it keeps failing with the same numbers, the site's own total is wrong; open an issue. |
+| `could not read the page: ...` | 1 | The site changed its layout. The parser needs a fix. |
+| `network error: ...` or `the site answered HTTP 500 ...` | 1 | Run it again later. |
+| `blocked: ...` | 3 | Wait a while, raise `--delay`, or check whether a VPN is on. |
+
+An empty list is refused as incomplete too, so a category with no products always exits 1. In a
+default `sync`, Tienda Volar is stored before the Volar catalog is read, and a failed Tienda
+sync ends the command before Volar.
 
 ## Mercado Libre
 
@@ -57,8 +73,8 @@ Each file becomes one run, dated by the file's modification time.
 - **Requests are sequential and one second apart.** Tienda Volar's footer says product and
   price data is for strictly personal use and forbids collecting it for reproduction or resale.
   Keep this tool personal and low-volume.
-- **Both parsers depend on undocumented page structure.** A site change raises `ParseError`
-  instead of storing wrong data.
+- **All parsers depend on undocumented page structure.** A missing field or an unexpected price
+  format is an error, never an empty price in the history.
 
 ## Develop
 

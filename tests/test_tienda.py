@@ -1,6 +1,7 @@
 import pytest
 
 from itau_volar import tienda
+from itau_volar.errors import IncompleteError, RefusedError, UnreadableError
 
 from .pages import gx_page, raw_product, search_page
 
@@ -74,16 +75,16 @@ def test_parse_search_collects_badge_captions():
 
 
 def test_a_store_page_without_page_state_is_reported_as_a_layout_change():
-    with pytest.raises(tienda.ParseError, match="layout probably changed"):
+    with pytest.raises(UnreadableError, match="layout probably changed"):
         tienda.parse_search("<html><title>Tecnología - Tienda Volar</title></html>")
 
 
 def test_a_challenge_page_is_reported_as_blocked_not_as_a_layout_change():
-    with pytest.raises(tienda.BlockedError, match="block or challenge page"):
+    with pytest.raises(RefusedError, match="block or challenge page"):
         tienda.parse_search("<html><title>Just a moment...</title></html>")
 
 
-def test_iter_search_walks_pages_until_the_total_is_reached():
+def test_fetch_search_walks_pages_until_the_total_is_reached():
     pages = {
         tienda.search_url(category=257, page=0): search_page(
             [raw_product(1), raw_product(2)], total=3
@@ -91,17 +92,16 @@ def test_iter_search_walks_pages_until_the_total_is_reached():
         tienda.search_url(category=257, page=1): search_page([raw_product(3)], total=3),
     }
 
-    listings = list(tienda.iter_search(pages.__getitem__, category=257))
+    listings = tienda.fetch_search(pages.__getitem__, category=257)
 
     assert [p.id for p in listings] == [1, 2, 3]
 
 
-def test_iter_search_stops_when_a_page_repeats_instead_of_looping_forever():
+def test_fetch_search_fails_when_a_page_repeats_instead_of_looping_or_stopping_short():
     same_page = search_page([raw_product(1)], total=99)
 
-    listings = list(tienda.iter_search(lambda _url: same_page))
-
-    assert [p.id for p in listings] == [1]
+    with pytest.raises(IncompleteError, match="read 1 of 99"):
+        tienda.fetch_search(lambda _url: same_page)
 
 
 def detail_page() -> str:
@@ -163,5 +163,5 @@ def test_parse_detail_turns_the_html_description_into_plain_text():
 
 
 def test_parse_detail_rejects_a_page_that_is_not_a_product():
-    with pytest.raises(tienda.ParseError, match="no vPRODUCTUI"):
+    with pytest.raises(UnreadableError, match="no vPRODUCTUI"):
         tienda.parse_detail(gx_page({}), "url")

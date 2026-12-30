@@ -6,6 +6,10 @@ The web app talks to a JSON API that answers without login.
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
+
+from .db import Source
+from .errors import ensure_complete, reading, unexpected_page
 
 BASE = "https://www.itauvolar.com.uy/volar"
 SEARCH_URL = f"{BASE}/api/catalog/search"
@@ -26,18 +30,34 @@ class CatalogItem:
 
 
 def parse_catalog(body: str) -> list[CatalogItem]:
-    return [
-        CatalogItem(
-            id=int(raw["id"]),
-            name=raw["name"].strip(),
-            category=(raw.get("category") or {}).get("description"),
-            miles=raw.get("miles"),
-            in_stock=not raw.get("isOutOfStock", False),
-            is_external=bool(raw.get("isExternal")),
-            url=f"{BASE}/#/productos/{raw['id']}",
-        )
-        for raw in json.loads(body)["products"]
-    ]
+    """The whole catalog: as many distinct products as its `count` says, or an error."""
+    try:
+        payload = json.loads(body)
+    except ValueError as error:
+        raise unexpected_page(body, "the catalog is not JSON") from error
+    with reading("catalog"):
+        expected = int(payload["count"])
+        items = {item.id: item for item in map(_item, payload["products"])}
+    ensure_complete(Source.VOLAR, expected, len(items))
+    return list(items.values())
+
+
+def _item(raw: dict[str, Any]) -> CatalogItem:
+    # A missing field is a changed layout; an empty one is a product without that value.
+    miles, category, out_of_stock = raw["miles"], raw["category"], raw["isOutOfStock"]
+    if not isinstance(miles, int | None):
+        raise TypeError(f"miles is not a whole number: {miles!r}")
+    if not isinstance(out_of_stock, bool):
+        raise TypeError(f"isOutOfStock is not true or false: {out_of_stock!r}")
+    return CatalogItem(
+        id=int(raw["id"]),
+        name=raw["name"].strip(),
+        category=category["description"] if category else None,
+        miles=miles,
+        in_stock=not out_of_stock,
+        is_external=bool(raw.get("isExternal")),
+        url=f"{BASE}/#/productos/{raw['id']}",
+    )
 
 
 def fetch_catalog(post_json: Callable[[str, dict[str, object]], str]) -> list[CatalogItem]:

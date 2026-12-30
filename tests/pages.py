@@ -27,3 +27,20 @@ def raw_product(pid: int, name: str = "Producto", **overrides: Any) -> dict[str,
 
 def search_page(products: list[dict[str, Any]], total: int, body: str = "") -> str:
     return gx_page({"vSEARCHRESPONSE": {"TotalCount": total, "Product": products}}, body)
+
+
+def volar_product(pid: int, **overrides: Any) -> dict[str, Any]:
+    return {
+        "id": pid,
+        "name": "Voucher",
+        "miles": 2000,
+        "category": {"description": "Gastronomía"},
+        "isOutOfStock": False,
+        "isExternal": False,
+    } | overrides
+
+
+def catalog(*products: dict[str, Any], count: int | None = None) -> str:
+    return json.dumps(
+        {"count": len(products) if count is None else count, "products": list(products)}
+    )

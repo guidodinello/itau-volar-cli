@@ -5,12 +5,22 @@ hidden `GXState` input, so we read that instead of scraping the visible HTML.
 """
 
 import html
+import itertools
 import json
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
+
+from .db import Source
+from .errors import (
+    IncompleteError,
+    UnreadableError,
+    ensure_complete,
+    reading,
+    unexpected_page,
+)
 
 BASE = "https://www.tiendavolar.com.uy"
 TECNOLOGIA = 257
@@ -19,28 +29,8 @@ ALL_CATEGORIES = 0
 _GXSTATE = re.compile(r"name=\"GXState\" value='(.*?)'\s*/?>", re.S)
 _PRODUCT_LINK = re.compile(r'href="(/[^"?]*\.producto\?(\d+))')
 _TRUNCATION_MARK = "..."
-
-
-# Text that only appears in a block or challenge page, never in a store page.
-_BLOCK_PAGE_MARKERS = (
-    "Just a moment",
-    "cf-browser-verification",
-    "Attention Required",
-    "Access Denied",
-    "Request unsuccessful",
-)
-
-
-class TiendaError(RuntimeError):
-    """Base for every error this module raises."""
-
-
-class ParseError(TiendaError):
-    """The store answered, but not with the structure this module reads."""
-
-
-class BlockedError(TiendaError):
-    """The request was answered by a block or challenge page, not by the store."""
+# 'U$S 1.299', '$ 2.490,50', '+3.000': Uruguayan format, and nothing else around it.
+_AMOUNT = re.compile(r"(?:U\$S|\$|\+)?\s*(\d{1,3}(?:\.\d{3})+|\d+)(?:,(\d{1,2}))?")
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,20 +75,24 @@ class Detail:
 def parse_gxstate(page: str) -> dict[str, Any]:
     match = _GXSTATE.search(page)
     if not match:
-        if any(marker in page for marker in _BLOCK_PAGE_MARKERS):
-            raise BlockedError("got a block or challenge page instead of the store page")
-        raise ParseError("page has no GXState block; the site layout probably changed")
-    return json.loads(html.unescape(match.group(1)))
+        raise unexpected_page(page, "page has no GXState block; the site layout probably changed")
+    with reading("page state"):
+        return json.loads(html.unescape(match.group(1)))
 
 
 def parse_amount(text: object) -> float | None:
-    """'U$S 1.299' -> 1299.0, '$ 2.490,50' -> 2490.5, '+3.000' -> 3000.0."""
-    if text is None:
+    """'U$S 1.299' -> 1299.0, '$ 2.490,50' -> 2490.5, '+3.000' -> 3000.0, '' -> None.
+
+    Raises `ValueError` on anything else, rather than guess: 'U$S 75.50' is not 7550.
+    """
+    stripped = "" if text is None else str(text).strip()
+    if not stripped:
         return None
-    digits = re.sub(r"[^\d.,]", "", str(text).replace("U$S", ""))
-    if not digits:
-        return None
-    return float(digits.replace(".", "").replace(",", "."))
+    match = _AMOUNT.fullmatch(stripped)
+    if not match:
+        raise ValueError(f"unexpected amount format: {stripped!r}")
+    whole, cents = match.groups()
+    return float(f"{whole.replace('.', '')}.{cents or 0}")
 
 
 def search_url(*, text: str = "", category: int = ALL_CATEGORIES, page: int = 0) -> str:
@@ -112,85 +106,94 @@ def product_url(product_id: int) -> str:
 
 def parse_search(page: str) -> tuple[int, list[Listing]]:
     """Return (total result count, products on this page)."""
-    response = _as_obj(parse_gxstate(page).get("vSEARCHRESPONSE"))
-    if not response:
-        raise ParseError("page has no vSEARCHRESPONSE")
+    state = parse_gxstate(page)
     urls = {int(pid): BASE + href for href, pid in _PRODUCT_LINK.findall(page)}
-
-    listings = []
-    for raw in response.get("Product", []):
-        pid = int(raw["Id"])
-        name = raw["Name"]
-        if name.endswith(_TRUNCATION_MARK):
-            name = _name_from_card(page, pid) or name
-        badges = raw.get("MarketingBadges", []) + raw.get("PromoBadges", [])
-        listings.append(
-            Listing(
-                id=pid,
-                code=str(raw.get("Code", "")),
-                name=name,
-                url=urls.get(pid, product_url(pid)),
-                currency=raw.get("CurrencySymbol", ""),
-                price=parse_amount(raw.get("Price")),
-                card_miles=_to_int(parse_amount(raw.get("Points"))),
-                price_with_card_miles=parse_amount(raw.get("PriceAndPoints")),
-                badges=tuple(b["caption"] for b in badges if b.get("caption")),
-            )
-        )
-    return int(response.get("TotalCount", len(listings))), listings
+    with reading("search page"):
+        response = _as_obj(state["vSEARCHRESPONSE"])
+        listings = [_listing(raw, page, urls) for raw in response["Product"]]
+        return int(response["TotalCount"]), listings
 
 
-def iter_search(
+def _listing(raw: dict[str, Any], page: str, urls: dict[int, str]) -> Listing:
+    # Indexed, not `.get`: a missing field is a changed layout, not a product without a price.
+    pid = int(raw["Id"])
+    name = raw["Name"]
+    if name.endswith(_TRUNCATION_MARK):
+        name = _name_from_card(page, pid) or name
+    badges = (raw["MarketingBadges"] or []) + (raw["PromoBadges"] or [])
+    return Listing(
+        id=pid,
+        code=str(raw.get("Code", "")),
+        name=name,
+        url=urls.get(pid, product_url(pid)),
+        currency=raw["CurrencySymbol"] or "",
+        price=parse_amount(raw["Price"]),
+        card_miles=_to_int(parse_amount(raw["Points"])),
+        price_with_card_miles=parse_amount(raw["PriceAndPoints"]),
+        badges=tuple(b["caption"] for b in badges if b.get("caption")),
+    )
+
+
+def fetch_search(
     fetch: Callable[[str], str],
     *,
     text: str = "",
     category: int = ALL_CATEGORIES,
     on_page: Callable[[int, int], None] | None = None,
-) -> Iterator[Listing]:
-    """Walk every result page. `fetch` maps a URL to its body.
+) -> list[Listing]:
+    """Walk every result page and return the whole list, or raise: never a part of it.
 
-    `on_page(products_so_far, total)` is called after each page.
+    `fetch` maps a URL to its body. `on_page(products_so_far, total)` is called after
+    each page.
     """
-    seen: set[int] = set()
-    page = 0
-    while True:
+    found: dict[int, Listing] = {}
+    expected = None
+    for page in itertools.count():
         total, listings = parse_search(fetch(search_url(text=text, category=category, page=page)))
-        fresh = [item for item in listings if item.id not in seen]
-        if not fresh:
-            return
-        seen.update(item.id for item in fresh)
-        yield from fresh
-        if on_page:
-            on_page(len(seen), total)
-        if len(seen) >= total:
-            return
-        page += 1
+        if expected is None:
+            expected = total
+        # Against the first total: after a removal, the last one can match a short walk.
+        if total != expected:
+            raise IncompleteError(
+                f"{Source.TIENDA}: incomplete: the total changed from {expected} to {total} "
+                "during the walk"
+            )
+        fresh = [item for item in listings if item.id not in found]
+        found.update((item.id, item) for item in fresh)
+        if fresh and on_page:
+            on_page(len(found), total)
+        # A page with nothing new also ends the walk, so it cannot loop forever.
+        if not fresh or len(found) >= expected:
+            break
+    ensure_complete(Source.TIENDA, expected, len(found))
+    return list(found.values())
 
 
 def parse_detail(page: str, url: str) -> Detail:
     state = parse_gxstate(page)
-    ui = _as_obj(state.get("vPRODUCTUI"))
-    if not ui:
-        raise ParseError("page has no vPRODUCTUI (product missing or layout changed)")
-    info = ui["Info"]
-    attributes = _attributes(state)
-    stock = (ui.get("QuickBuy") or {}).get("StockMax")
-    return Detail(
-        id=int(info["Id"]),
-        code=str(info.get("ProductCode", "")),
-        name=info["Name"],
-        brand=info.get("Brand") or attributes.get("Marca"),
-        barcode=info.get("ProductBarCode") or None,
-        currency=info.get("StandardPriceCurrencySymbol", ""),
-        price=parse_amount(info.get("StandardPrice")),
-        mile_value=float(info["SellPointValue"]) if info.get("SellPointValue") else None,
-        max_miles=_max_miles(state),
-        stock_max=int(stock) if stock not in (None, "") else None,
-        category_path=_breadcrumb(page),
-        description=_strip_tags(info.get("ProductObs", "")),
-        attributes=attributes,
-        url=info.get("Uri") or url,
-    )
+    with reading("product page"):
+        ui = _as_obj(state.get("vPRODUCTUI"))
+        if not ui:
+            raise UnreadableError("page has no vPRODUCTUI (product missing or layout changed)")
+        info = ui["Info"]
+        attributes = _attributes(state)
+        stock = (ui.get("QuickBuy") or {}).get("StockMax")
+        return Detail(
+            id=int(info["Id"]),
+            code=str(info.get("ProductCode", "")),
+            name=info["Name"],
+            brand=info.get("Brand") or attributes.get("Marca"),
+            barcode=info.get("ProductBarCode") or None,
+            currency=info["StandardPriceCurrencySymbol"] or "",
+            price=parse_amount(info["StandardPrice"]),
+            mile_value=float(info["SellPointValue"]) if info.get("SellPointValue") else None,
+            max_miles=_max_miles(state),
+            stock_max=int(stock) if stock not in (None, "") else None,
+            category_path=_breadcrumb(page),
+            description=_strip_tags(info.get("ProductObs", "")),
+            attributes=attributes,
+            url=info.get("Uri") or url,
+        )
 
 
 def _as_obj(value: Any) -> Any:

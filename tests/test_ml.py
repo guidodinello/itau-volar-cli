@@ -1,6 +1,7 @@
 import pytest
 
-from itau_volar.ml import Listing, PageKind, ParseError, parse_page, synthetic_id
+from itau_volar.errors import UnreadableError
+from itau_volar.ml import Listing, PageKind, parse_page, synthetic_id
 
 from .ml_pages import OFFICIAL_STORE_LISTING, SEARCH_PAGE, SNAPSHOT, USED_LISTING
 
@@ -89,12 +90,12 @@ def test_a_listing_page_gives_its_publication_with_condition_and_seller(text, ex
     ids=["snapshot", "empty", "search-without-result-count", "result-count-without-results"],
 )
 def test_text_that_is_not_a_known_page_is_refused(text):
-    with pytest.raises(ParseError, match="neither a Mercado Libre search page nor a listing"):
+    with pytest.raises(UnreadableError, match="neither a Mercado Libre search page nor a listing"):
         parse_page(text)
 
 
 def test_a_search_page_whose_cards_cannot_be_read_is_refused():
     no_cards = SEARCH_PAGE.split("Más relevantes")[0] + "Más relevantes\nOtras personas buscaron"
 
-    with pytest.raises(ParseError, match="has no result cards"):
+    with pytest.raises(UnreadableError, match="has no result cards"):
         parse_page(no_cards)

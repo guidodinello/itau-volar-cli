@@ -8,7 +8,6 @@ import pytest
 
 from itau_volar import cli
 from itau_volar.db import Product, Source, connect, record_run
-from itau_volar.http import Client
 
 from .ml_pages import OFFICIAL_STORE_LISTING, SEARCH_PAGE, SNAPSHOT
 from .pages import gx_page
@@ -38,11 +37,6 @@ def database(tmp_path, monkeypatch):
         ],
     )
     connection.close()
-
-
-def serve(monkeypatch, respond) -> None:
-    """Replace the network: every GET is answered by `respond(url)`."""
-    monkeypatch.setattr(Client, "get", lambda _self, url: respond(url))
 
 
 def test_search_json_prints_the_matching_products_as_data(database, capsys):
@@ -78,7 +72,7 @@ def test_search_matches_words_ignoring_accents_and_case(database, capsys):
     assert "Parlante" not in out
 
 
-def test_show_json_prints_the_product_detail_as_data(monkeypatch, capsys):
+def test_show_json_prints_the_product_detail_as_data(web, capsys):
     page = gx_page(
         {
             "vPRODUCTUI": {
@@ -92,7 +86,7 @@ def test_show_json_prints_the_product_detail_as_data(monkeypatch, capsys):
             }
         }
     )
-    serve(monkeypatch, lambda _url: page)
+    web(lambda _url: page)
 
     exit_code = cli.main(["show", "7", "--json"])
 
@@ -101,35 +95,35 @@ def test_show_json_prints_the_product_detail_as_data(monkeypatch, capsys):
     assert (shown["id"], shown["price"], shown["mile_value"]) == (7, 75.0, 0.0125)
 
 
-def test_a_challenge_page_exits_with_the_blocked_code(monkeypatch, caplog):
-    serve(monkeypatch, lambda _url: "<title>Just a moment...</title>")
+def test_a_challenge_page_exits_with_the_blocked_code(web, caplog):
+    web(lambda _url: "<title>Just a moment...</title>")
 
     assert cli.main(["show", "7"]) == 3
     assert "blocked" in caplog.text
 
 
 @pytest.mark.parametrize("status", [403, 429])
-def test_a_refusing_http_status_exits_with_the_blocked_code(monkeypatch, status):
+def test_a_refusing_http_status_exits_with_the_blocked_code(web, status):
     def refuse(url):
         raise urllib.error.HTTPError(url, status, "refused", None, io.BytesIO())
 
-    serve(monkeypatch, refuse)
+    web(refuse)
 
     assert cli.main(["show", "7"]) == 3
 
 
-def test_a_changed_layout_exits_with_the_generic_error_code(monkeypatch, caplog):
-    serve(monkeypatch, lambda _url: "<html>new design</html>")
+def test_a_changed_layout_exits_with_the_generic_error_code(web, caplog):
+    web(lambda _url: "<html>new design</html>")
 
     assert cli.main(["show", "7"]) == 1
     assert "layout probably changed" in caplog.text
 
 
-def test_a_server_error_is_not_reported_as_blocked(monkeypatch):
+def test_a_server_error_is_not_reported_as_blocked(web):
     def fail(url):
         raise urllib.error.HTTPError(url, 500, "boom", None, io.BytesIO())
 
-    serve(monkeypatch, fail)
+    web(fail)
 
     assert cli.main(["show", "7"]) == 1
 
@@ -177,6 +171,24 @@ def test_import_skips_an_unreadable_file_but_keeps_the_others(database, tmp_path
     assert exit_code == 1
     assert "snapshot.txt: skipped" in caplog.text
     assert [row["id"] for row in rows] == [1519754514]
+
+
+@pytest.fixture
+def empty_database(tmp_path, monkeypatch):
+    path = tmp_path / "volar.db"
+    monkeypatch.setenv("VOLAR_DB", str(path))
+    return path
+
+
+def import_on(tmp_path, day: int, text: str) -> int:
+    page = saved_page(tmp_path, f"day-{day}.txt", text, datetime(2026, 11, day, tzinfo=UTC))
+    return cli.main(["import", "ml", str(page)])
+
+
+def test_a_search_page_sorted_above_its_result_count_is_skipped(empty_database, tmp_path, caplog):
+    assert import_on(tmp_path, 1, "Ordenar por\nBeats fit pro\n33 resultados") == 1
+
+    assert "skipped" in caplog.text
 
 
 def test_sync_does_not_offer_mercado_libre(capsys):
