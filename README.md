@@ -42,7 +42,8 @@ as gone. When it can't, it stores nothing for that source and says why:
 
 | Message | Exit | What to do |
 | --- | --- | --- |
-| `tienda: incomplete: read 549 of 550 products; that source stored nothing. Run the sync again.` | 1 | Run it again: the store probably changed during the walk. If it keeps failing with the same numbers, the site's own total is wrong; open an issue. |
+| `tienda: incomplete: the total changed from 550 to 549 during the walk; that source stored nothing. Run the sync again.` | 1 | Run it again: a product entered or left the store during the walk. |
+| `tienda: incomplete: read 549 of 550 products; ...` | 1 | Run it again. If it keeps failing with the same numbers, the site's own total is wrong; open an issue. |
 | `could not read the page: ...` | 1 | The site changed its layout. The parser needs a fix. |
 | `network error: ...` or `the site answered HTTP 500 ...` | 1 | Run it again later. |
 | `blocked: ...` | 3 | Wait a while, raise `--delay`, or check whether a VPN is on. |
@@ -61,7 +62,9 @@ order: an older page adds history without replacing current prices. A page alrea
 search or publication, date and prices) is not stored twice.
 
 A saved page shows only part of a search, so `changes ml` never reports a product as gone, and
-reports it as new only if no earlier import of that search had it.
+reports it as new only if no earlier import of that search had it. It compares only the last two
+imported pages of a search, so a price change on a product the previous page did not have is not
+shown.
 
 - **Search pages** (`listado.mercadolibre.com.uy/<query>`) give one row per result card: title,
   seller, current price. The text has no item links, ids or condition, so a row's id is a hash
