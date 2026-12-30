@@ -3,6 +3,7 @@
 Observations are what make price drops, new products and restocks visible.
 """
 
+import json
 import os
 import sqlite3
 import unicodedata
@@ -112,6 +113,32 @@ def _timestamp(at: datetime) -> str:
     return at.isoformat(timespec="seconds")
 
 
+def _observations(connection: sqlite3.Connection, run_id: int) -> set[tuple]:
+    rows = connection.execute(
+        "SELECT id, price, miles, in_stock FROM observations WHERE run_id = ?", (run_id,)
+    )
+    return {tuple(row) for row in rows}
+
+
+def _same_import_ids(
+    connection: sqlite3.Connection,
+    source: str,
+    scope: str,
+    started_at: str,
+    observations: set[tuple],
+) -> list[int]:
+    """The stored runs that are one import: same scope, date and observations."""
+    same_date = connection.execute(
+        "SELECT run_id FROM runs WHERE source = ? AND scope = ? AND started_at = ?",
+        (source, scope, started_at),
+    ).fetchall()
+    return [
+        run["run_id"]
+        for run in same_date
+        if _observations(connection, run["run_id"]) == observations
+    ]
+
+
 def already_recorded(
     connection: sqlite3.Connection,
     source: Source,
@@ -120,22 +147,8 @@ def already_recorded(
     at: datetime,
 ) -> bool:
     """Whether a run with this date and exactly these observations is stored."""
-    wanted = {(p.id, p.price, p.miles, p.in_stock) for p in products}
-    same_date = connection.execute(
-        "SELECT run_id FROM runs WHERE source = ? AND scope = ? AND started_at = ?",
-        (source, scope, _timestamp(at)),
-    ).fetchall()
-    return any(
-        wanted
-        == {
-            tuple(row)
-            for row in connection.execute(
-                "SELECT id, price, miles, in_stock FROM observations WHERE run_id = ?",
-                (run["run_id"],),
-            )
-        }
-        for run in same_date
-    )
+    observations = {(p.id, p.price, p.miles, p.in_stock) for p in products}
+    return bool(_same_import_ids(connection, source, scope, _timestamp(at), observations))
 
 
 def record_run(
@@ -211,6 +224,19 @@ def record_run(
     return run_id
 
 
+def _copies_of(connection: sqlite3.Connection, run: sqlite3.Row) -> str:
+    """The run ids holding the same import as `run`, as a JSON list to leave out of its past.
+
+    Earlier versions stored a page again on each import. Two syncs are never copies.
+    """
+    if run["source"] in SYNCABLE_SOURCES:
+        return "[]"
+    observations = _observations(connection, run["run_id"])
+    return json.dumps(
+        _same_import_ids(connection, run["source"], run["scope"], run["started_at"], observations)
+    )
+
+
 def last_two_runs(
     connection: sqlite3.Connection, source: Source
 ) -> tuple[sqlite3.Row, sqlite3.Row] | None:
@@ -226,8 +252,15 @@ def last_two_runs(
         return None
     previous = connection.execute(
         "SELECT * FROM runs WHERE source = ? AND scope = ? AND (started_at, run_id) < (?, ?) "
+        "AND run_id NOT IN (SELECT value FROM json_each(?)) "
         "ORDER BY started_at DESC, run_id DESC LIMIT 1",
-        (source, newest["scope"], newest["started_at"], newest["run_id"]),
+        (
+            source,
+            newest["scope"],
+            newest["started_at"],
+            newest["run_id"],
+            _copies_of(connection, newest),
+        ),
     ).fetchone()
     return None if previous is None else (previous, newest)
 
@@ -245,6 +278,7 @@ def changes_between(
             "scope": newest["scope"],
             "started_at": newest["started_at"],
             "complete": newest["source"] in SYNCABLE_SOURCES,
+            "copies": _copies_of(connection, newest),
         },
     ).fetchall()
 
@@ -275,6 +309,7 @@ WHERE p.source = :source
   AND (:complete OR old.id IS NOT NULL OR NOT EXISTS (
         SELECT 1 FROM observations seen JOIN runs ON runs.run_id = seen.run_id
         WHERE seen.source = p.source AND seen.id = p.id AND runs.scope = :scope
-          AND (runs.started_at, runs.run_id) < (:started_at, :new)))
+          AND (runs.started_at, runs.run_id) < (:started_at, :new)
+          AND runs.run_id NOT IN (SELECT value FROM json_each(:copies))))
 ORDER BY change, p.name
 """

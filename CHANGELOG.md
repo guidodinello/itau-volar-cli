@@ -34,4 +34,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of ending in a traceback.
 - Importing an older page after a newer one no longer replaces current values, and `changes`
   compares runs by date instead of import order.
-- Importing the same page twice stores it once.
+- Importing the same page twice stores it once, and `changes ml` does not compare a page with
+  copies of itself that an earlier version stored.
