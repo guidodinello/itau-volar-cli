@@ -25,19 +25,46 @@ uv run volar sql "SELECT name, price FROM products WHERE source = 'tienda' ORDER
 uv run volar import ml ~/.firefox-mcp/output/page-text-*.txt   # Mercado Libre pages, see below
 ```
 
-`search` and `show` take `--json` for structured output. Exit codes: `0` ok, `1` error
-(network, changed page layout, database), `3` the site refused or challenged the request.
+`search` and `show` take `--json` for structured output. `search` includes `last_seen`: a product
+with an old date was not in the latest runs, so its price and stock may be out of date.
+
+Exit codes: `0` ok, `1` error (network, HTTP error, unreadable or incomplete answer, database),
+`3` the site refused or challenged the request.
 
 The database lives at `~/.local/share/itau-volar/volar.db` (override with `VOLAR_DB`).
 Tables: `products` (current state), `runs`, `observations` (one row per product per sync).
 `search` and `sql` match accents loosely through the `fold()` SQL function.
+
+## When a sync is refused
+
+A sync stores a source only if it read all of it, because `changes` reports whatever is missing
+as gone. When it can't, it stores nothing for that source and says why:
+
+| Message | Exit | What to do |
+| --- | --- | --- |
+| `tienda: incomplete: the total changed from 550 to 549 during the walk; that source stored nothing. Run the sync again.` | 1 | Run it again: a product entered or left the store during the walk. |
+| `tienda: incomplete: read 549 of 550 products; ...` | 1 | Run it again. If it keeps failing with the same numbers, the site's own total is wrong; open an issue. |
+| `could not read the page: ...` | 1 | The site changed its layout. The parser needs a fix. |
+| `network error: ...` or `the site answered HTTP 500 ...` | 1 | Run it again later. |
+| `blocked: ...` | 3 | Wait a while, raise `--delay`, or check whether a VPN is on. |
+
+An empty list is refused as incomplete too, so a category with no products always exits 1. In a
+default `sync`, Tienda Volar is stored before the Volar catalog is read, and a failed Tienda
+sync ends the command before Volar.
 
 ## Mercado Libre
 
 Mercado Libre refuses plain HTTP clients, so `volar` never requests it. Open the page in
 Firefox (the [Firefox MCP](https://github.com/mozilla/firefox-mcp) works: `get_page_text`
 with `saveTo` writes the visible text to `~/.firefox-mcp/output/`), then import the files.
-Each file becomes one run, dated by the file's modification time.
+Each file becomes one run, dated by the file's modification time. Files can be imported in any
+order: an older page adds history without replacing current prices. A page already imported (same
+search or publication, date and prices) is not stored twice.
+
+A saved page shows only part of a search, so `changes ml` never reports a product as gone, and
+reports it as new only if no earlier import of that search had it. It compares only the last two
+imported pages of a search, so a price change on a product the previous page did not have is not
+shown.
 
 - **Search pages** (`listado.mercadolibre.com.uy/<query>`) give one row per result card: title,
   seller, current price. The text has no item links, ids or condition, so a row's id is a hash
@@ -57,8 +84,8 @@ Each file becomes one run, dated by the file's modification time.
 - **Requests are sequential and one second apart.** Tienda Volar's footer says product and
   price data is for strictly personal use and forbids collecting it for reproduction or resale.
   Keep this tool personal and low-volume.
-- **Both parsers depend on undocumented page structure.** A site change raises `ParseError`
-  instead of storing wrong data.
+- **All parsers depend on undocumented page structure.** A missing field or an unexpected price
+  format is an error, never an empty price in the history.
 
 ## Develop
 

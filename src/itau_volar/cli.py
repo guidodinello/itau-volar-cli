@@ -5,26 +5,26 @@ import dataclasses
 import json
 import sqlite3
 import sys
-import urllib.error
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
-from http import HTTPStatus
 from pathlib import Path
 
 from logger import get_logger, init_logging
 
 from . import ml, tienda, volar
 from .db import (
-    CHANGES_SQL,
     SYNCABLE_SOURCES,
     Product,
     Source,
+    already_recorded,
+    changes_between,
     connect,
     db_path,
     fold,
     last_two_runs,
     record_run,
 )
+from .errors import IncompleteError, RefusedError, SourceError, UnreadableError
 from .http import DEFAULT_DELAY_SECONDS, Client
 
 log = get_logger("volar")
@@ -37,14 +37,13 @@ _BLOCKED_HINT = (
     "the site refused the request; this is not a bug in the parser. "
     "Wait a while, raise --delay, or check whether a VPN is on."
 )
-_BLOCKING_STATUSES = frozenset({HTTPStatus.FORBIDDEN, HTTPStatus.TOO_MANY_REQUESTS})
 
 _TABLE_COLUMNS = """source, id, name, currency AS cur, price, miles,
     price_with_miles AS cash_left, CASE WHEN in_stock THEN '' ELSE 'out' END AS stock, badges,
-    seller"""
+    seller, date(last_seen) AS last_seen"""
 _JSON_COLUMNS = (
     "source, id, name, category, currency, price, miles, price_with_miles, in_stock, badges, "
-    "seller, condition, url"
+    "seller, condition, url, last_seen"
 )
 
 
@@ -54,18 +53,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     init_logging(stream=sys.stderr)
     try:
         return args.run(args)
-    except tienda.BlockedError as error:
+    except RefusedError as error:
         log.error("blocked: %s. %s", error, _BLOCKED_HINT)
         return _EXIT_BLOCKED
-    except urllib.error.HTTPError as error:
-        if error.code in _BLOCKING_STATUSES:
-            log.error("blocked: HTTP %d. %s", error.code, _BLOCKED_HINT)
-            return _EXIT_BLOCKED
-        log.error("the site answered HTTP %d for %s", error.code, error.url)
-    except (urllib.error.URLError, TimeoutError) as error:
-        log.error("network error: %s", error)
-    except tienda.ParseError as error:
+    except UnreadableError as error:
         log.error("could not read the page: %s", error)
+    except IncompleteError as error:
+        log.error("%s; that source stored nothing. Run the sync again.", error)
+    except SourceError as error:
+        log.error("%s", error)
     except sqlite3.Error as error:
         log.error("database error: %s", error)
     return _EXIT_ERROR
@@ -153,7 +149,7 @@ def _tienda_products(client: Client, category: int) -> list[Product]:
             price_with_miles=item.price_with_card_miles,
             badges=", ".join(item.badges) or None,
         )
-        for item in tienda.iter_search(client.get, category=category, on_page=progress)
+        for item in tienda.fetch_search(client.get, category=category, on_page=progress)
     ]
 
 
@@ -179,7 +175,7 @@ def _import(args: argparse.Namespace) -> int:
     for path in args.files:
         try:
             page = ml.parse_page(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ml.ParseError) as error:
+        except (OSError, UnicodeDecodeError, UnreadableError) as error:
             log.error("%s: skipped: %s", path, error)
             failed += 1
             continue
@@ -197,6 +193,9 @@ def _import(args: argparse.Namespace) -> int:
             for item in page.listings
         ]
         saved_at = datetime.fromtimestamp(path.stat().st_mtime, UTC)
+        if already_recorded(connection, Source.ML, page.scope, products, saved_at):
+            log.info("%s: already imported (%s)", path.name, page.scope)
+            continue
         record_run(connection, Source.ML, page.scope, products, at=saved_at)
         log.info("%s: stored %d products (%s)", path.name, len(products), page.scope)
     return _EXIT_ERROR if failed else 0
@@ -266,11 +265,7 @@ def _changes(args: argparse.Namespace) -> int:
         return 1
     previous, newest = runs
     log.info("%s: %s -> %s", newest["scope"], previous["started_at"], newest["started_at"])
-    rows = connection.execute(
-        CHANGES_SQL,
-        {"old": previous["run_id"], "new": newest["run_id"], "source": args.source},
-    ).fetchall()
-    _print_table(rows)
+    _print_table(changes_between(connection, previous, newest))
     return 0
 
 

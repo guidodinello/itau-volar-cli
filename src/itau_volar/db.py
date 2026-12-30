@@ -3,6 +3,7 @@
 Observations are what make price drops, new products and restocks visible.
 """
 
+import json
 import os
 import sqlite3
 import unicodedata
@@ -21,6 +22,8 @@ class Source(StrEnum):
     ML = "ml"  # Mercado Libre: imported from saved pages (`volar import`), never synced
 
 
+# A sync stores a run only when it read its whole scope, so only these sources can tell that
+# a product is gone. A saved Mercado Libre page shows part of a search.
 SYNCABLE_SOURCES = (Source.TIENDA, Source.VOLAR)
 
 
@@ -106,6 +109,48 @@ def connect(path: Path) -> sqlite3.Connection:
     return connection
 
 
+def _timestamp(at: datetime) -> str:
+    return at.isoformat(timespec="seconds")
+
+
+def _observations(connection: sqlite3.Connection, run_id: int) -> set[tuple]:
+    rows = connection.execute(
+        "SELECT id, price, miles, in_stock FROM observations WHERE run_id = ?", (run_id,)
+    )
+    return {tuple(row) for row in rows}
+
+
+def _same_import_ids(
+    connection: sqlite3.Connection,
+    source: str,
+    scope: str,
+    started_at: str,
+    observations: set[tuple],
+) -> list[int]:
+    """The stored runs that are one import: same scope, date and observations."""
+    same_date = connection.execute(
+        "SELECT run_id FROM runs WHERE source = ? AND scope = ? AND started_at = ?",
+        (source, scope, started_at),
+    ).fetchall()
+    return [
+        run["run_id"]
+        for run in same_date
+        if _observations(connection, run["run_id"]) == observations
+    ]
+
+
+def already_recorded(
+    connection: sqlite3.Connection,
+    source: Source,
+    scope: str,
+    products: list[Product],
+    at: datetime,
+) -> bool:
+    """Whether a run with this date and exactly these observations is stored."""
+    observations = {(p.id, p.price, p.miles, p.in_stock) for p in products}
+    return bool(_same_import_ids(connection, source, scope, _timestamp(at), observations))
+
+
 def record_run(
     connection: sqlite3.Connection,
     source: Source,
@@ -115,9 +160,10 @@ def record_run(
 ) -> int:
     """Store one sync: upsert the products and add an observation for each.
 
-    `at` is when the sync happened; it defaults to the current time.
+    `at` is when the sync happened; it defaults to the current time. A run older than
+    what a product already holds only extends its history: current values stay.
     """
-    now = (at or datetime.now(UTC)).isoformat(timespec="seconds")
+    now = _timestamp(at or datetime.now(UTC))
     with connection:
         run_id = connection.execute(
             "INSERT INTO runs (source, scope, started_at, product_count) VALUES (?, ?, ?, ?)",
@@ -139,6 +185,7 @@ def record_run(
                     seller = excluded.seller,
                     condition = COALESCE(excluded.condition, products.condition),
                     last_seen = excluded.last_seen
+                WHERE excluded.last_seen >= products.last_seen
                 """,
                 (
                     p.source,
@@ -158,6 +205,15 @@ def record_run(
                     now,
                 ),
             )
+            # What an older run can still add; a no-op after a newer one.
+            connection.execute(
+                """
+                UPDATE products SET first_seen = MIN(first_seen, ?),
+                    category = COALESCE(category, ?), condition = COALESCE(condition, ?)
+                WHERE source = ? AND id = ?
+                """,
+                (now, p.category, p.condition, p.source, p.id),
+            )
             connection.execute(
                 "INSERT INTO observations (run_id, source, id, price, miles, in_stock) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -168,24 +224,68 @@ def record_run(
     return run_id
 
 
+def _copies_of(connection: sqlite3.Connection, run: sqlite3.Row) -> str:
+    """The run ids holding the same import as `run`, as a JSON list to leave out of its past.
+
+    Earlier versions stored a page again on each import. Two syncs are never copies.
+    """
+    if run["source"] in SYNCABLE_SOURCES:
+        return "[]"
+    observations = _observations(connection, run["run_id"])
+    return json.dumps(
+        _same_import_ids(connection, run["source"], run["scope"], run["started_at"], observations)
+    )
+
+
 def last_two_runs(
     connection: sqlite3.Connection, source: Source
 ) -> tuple[sqlite3.Row, sqlite3.Row] | None:
-    """The newest run of `source` and the previous run with the same scope."""
+    """The newest run of `source` and the previous run with the same scope.
+
+    Newest by date, not by insertion: pages can be imported in any order.
+    """
     newest = connection.execute(
-        "SELECT * FROM runs WHERE source = ? ORDER BY run_id DESC LIMIT 1", (source,)
+        "SELECT * FROM runs WHERE source = ? ORDER BY started_at DESC, run_id DESC LIMIT 1",
+        (source,),
     ).fetchone()
     if newest is None:
         return None
     previous = connection.execute(
-        "SELECT * FROM runs WHERE source = ? AND scope = ? AND run_id < ? "
-        "ORDER BY run_id DESC LIMIT 1",
-        (source, newest["scope"], newest["run_id"]),
+        "SELECT * FROM runs WHERE source = ? AND scope = ? AND (started_at, run_id) < (?, ?) "
+        "AND run_id NOT IN (SELECT value FROM json_each(?)) "
+        "ORDER BY started_at DESC, run_id DESC LIMIT 1",
+        (
+            source,
+            newest["scope"],
+            newest["started_at"],
+            newest["run_id"],
+            _copies_of(connection, newest),
+        ),
     ).fetchone()
     return None if previous is None else (previous, newest)
 
 
-CHANGES_SQL = """
+def changes_between(
+    connection: sqlite3.Connection, previous: sqlite3.Row, newest: sqlite3.Row
+) -> list[sqlite3.Row]:
+    """What differs between two runs of one scope, as returned by `last_two_runs`."""
+    return connection.execute(
+        _CHANGES_SQL,
+        {
+            "old": previous["run_id"],
+            "new": newest["run_id"],
+            "source": newest["source"],
+            "scope": newest["scope"],
+            "started_at": newest["started_at"],
+            "complete": newest["source"] in SYNCABLE_SOURCES,
+            "copies": _copies_of(connection, newest),
+        },
+    ).fetchall()
+
+
+# A partial run proves nothing by leaving a product out: no 'gone', and 'new' only when no
+# earlier run of the scope had it.
+_CHANGES_SQL = """
 SELECT CASE
          WHEN old.id IS NULL THEN 'new'
          WHEN new.id IS NULL THEN 'gone'
@@ -205,5 +305,11 @@ WHERE p.source = :source
   AND (old.id IS NULL OR new.id IS NULL
        OR old.in_stock != new.in_stock
        OR COALESCE(old.price, old.miles, -1) != COALESCE(new.price, new.miles, -1))
+  AND (:complete OR new.id IS NOT NULL)
+  AND (:complete OR old.id IS NOT NULL OR NOT EXISTS (
+        SELECT 1 FROM observations seen JOIN runs ON runs.run_id = seen.run_id
+        WHERE seen.source = p.source AND seen.id = p.id AND runs.scope = :scope
+          AND (runs.started_at, runs.run_id) < (:started_at, :new)
+          AND runs.run_id NOT IN (SELECT value FROM json_each(:copies))))
 ORDER BY change, p.name
 """

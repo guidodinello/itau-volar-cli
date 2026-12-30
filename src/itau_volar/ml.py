@@ -2,8 +2,8 @@
 
 Mercado Libre refuses plain HTTP clients, so this tool never fetches it. Instead it reads the
 visible text of pages opened in a real browser (the Firefox MCP's `get_page_text` saves it to
-a file). Two page kinds are understood; anything else raises `ParseError` instead of storing
-guesses:
+a file). Two page kinds are understood; anything else raises `UnreadableError` instead of
+storing guesses:
 
 - a search page (`listado.mercadolibre.com.uy/<query>`): one row per result card. The text
   carries no item ids, links or condition, so rows get a stable synthetic id (title + seller),
@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from .db import fold
+from .errors import UnreadableError
 
 SEARCH_URL = "https://listado.mercadolibre.com.uy/{slug}"
 LISTING_URL = "https://articulo.mercadolibre.com.uy/MLU-{id}"
@@ -38,10 +39,6 @@ _ID_MASK = (1 << 63) - 1
 
 type Price = tuple[str, float]  # (currency, value)
 type Card = tuple[str, str | None, list[Price]]  # (title, seller, prices)
-
-
-class ParseError(ValueError):
-    """The text is not a Mercado Libre page this module understands."""
 
 
 class PageKind(StrEnum):
@@ -74,7 +71,7 @@ def parse_page(text: str) -> Page:
         return _parse_listing(lines)
     if any(_RESULT_COUNT.match(line) for line in lines) and "Ordenar por" in lines:
         return _parse_search(lines)
-    raise ParseError("neither a Mercado Libre search page nor a listing page")
+    raise UnreadableError("neither a Mercado Libre search page nor a listing page")
 
 
 def synthetic_id(title: str, seller: str | None) -> int:
@@ -91,8 +88,10 @@ def _parse_search(lines: list[str]) -> Page:
     count_at = next(i for i, line in enumerate(lines) if _RESULT_COUNT.match(line))
     query = lines[count_at - 1].strip()
     if not query:
-        raise ParseError("search page without a query above the result count")
+        raise UnreadableError("search page without a query above the result count")
     url = SEARCH_URL.format(slug=slug(query))
+    if "Ordenar por" not in lines[count_at:]:
+        raise UnreadableError(f"search page for {query!r} has no result list below its count")
     start = lines.index("Ordenar por", count_at)
     listings: dict[int, Listing] = {}
     for title, seller, prices in _cards(lines, start):
@@ -108,7 +107,7 @@ def _parse_search(lines: list[str]) -> Page:
         # Search pages repeat cards (ads and organic results); keep the first.
         listings.setdefault(listing.id, listing)
     if not listings:
-        raise ParseError(f"search page for {query!r} has no result cards")
+        raise UnreadableError(f"search page for {query!r} has no result cards")
     return Page(PageKind.SEARCH, f"search:{slug(query)}", list(listings.values()))
 
 
@@ -195,7 +194,9 @@ def _parse_listing(lines: list[str]) -> Page:
         ((i, m[1]) for i, m in enumerate(map(_CONDITION.match, lines)) if m), (None, None)
     )
     if head is None or head + 1 >= len(lines):
-        raise ParseError(f"listing {publication}: no condition line (Nuevo/Usado) above the title")
+        raise UnreadableError(
+            f"listing {publication}: no condition line (Nuevo/Usado) above the title"
+        )
     title = lines[head + 1].strip()
     prices: list[Price] = []
     i = head + 2
@@ -207,7 +208,7 @@ def _parse_listing(lines: list[str]) -> Page:
         prices.append(price[0])
         i = price[1]
     if not prices:
-        raise ParseError(f"listing {publication}: no price below the title")
+        raise UnreadableError(f"listing {publication}: no price below the title")
     currency, price = prices[-1]
     return Page(
         PageKind.LISTING,

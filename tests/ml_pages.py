@@ -159,3 +159,11 @@ SNAPSHOT = "\n".join(
         '  uid=e2 h1 "Garmin forerunner 165"',
     ]
 )
+
+
+def results_page(query: str, *cards: tuple[str, str]) -> str:
+    """A search page holding just the given (title, price) cards."""
+    lines = [query, "33 resultados", "Ordenar por", "Más relevantes"]
+    for title, price in cards:
+        lines += [title, "$", price]
+    return "\n".join(lines)
