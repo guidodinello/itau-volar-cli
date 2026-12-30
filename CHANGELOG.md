@@ -23,9 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Logging goes through the shared `logger` package, still on stderr.
 - `volar sync` stores a source only if it read the whole list the site announced; otherwise it
   stores nothing for it and exits 1. An empty list is refused too.
+- `volar changes ml` never reports "gone", and reports "new" only if no earlier import of that
+  search had the product.
 
 ### Fixed
 - A missing field or an unexpected price format is now an error instead of an empty or wrong
   price in the history.
 - Volar challenge pages exit 3, and dropped connections and unexpected answers exit 1, instead
   of ending in a traceback.
+- Importing an older page after a newer one no longer replaces current values, and `changes`
+  compares runs by date instead of import order.
+- Importing the same page twice stores it once.

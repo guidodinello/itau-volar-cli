@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 import os
 import urllib.error
 from datetime import UTC, datetime
@@ -9,7 +10,7 @@ import pytest
 from itau_volar import cli
 from itau_volar.db import Product, Source, connect, record_run
 
-from .ml_pages import OFFICIAL_STORE_LISTING, SEARCH_PAGE, SNAPSHOT
+from .ml_pages import OFFICIAL_STORE_LISTING, SEARCH_PAGE, SNAPSHOT, results_page
 from .pages import gx_page
 
 
@@ -183,6 +184,73 @@ def empty_database(tmp_path, monkeypatch):
 def import_on(tmp_path, day: int, text: str) -> int:
     page = saved_page(tmp_path, f"day-{day}.txt", text, datetime(2026, 11, day, tzinfo=UTC))
     return cli.main(["import", "ml", str(page)])
+
+
+def changed(capsys) -> list[list[str]]:
+    """The (change, title) pairs `changes ml` prints."""
+    capsys.readouterr()
+    assert cli.main(["changes", "ml"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    if lines == ["(no rows)"]:
+        return []
+    return [[line.split()[0], " ".join(line.split()[2:4])] for line in lines[1:-1]]
+
+
+def test_an_older_page_imported_last_does_not_replace_the_current_price(
+    empty_database, tmp_path, capsys
+):
+    import_on(tmp_path, 28, OFFICIAL_STORE_LISTING.replace("9.344", "8.000"))
+    import_on(tmp_path, 20, OFFICIAL_STORE_LISTING)
+
+    [product] = (
+        connect(empty_database)
+        .execute("SELECT price, first_seen, last_seen FROM products")
+        .fetchall()
+    )
+    assert tuple(product) == (8000.0, "2026-11-20T00:00:00+00:00", "2026-11-28T00:00:00+00:00")
+    assert [change for change, _ in changed(capsys)] == ["cheaper"]
+
+
+def test_importing_the_same_page_twice_stores_it_once(empty_database, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    assert import_on(tmp_path, 28, OFFICIAL_STORE_LISTING) == 0
+
+    assert import_on(tmp_path, 28, OFFICIAL_STORE_LISTING) == 0
+
+    assert "already imported" in caplog.text
+    assert len(connect(empty_database).execute("SELECT * FROM runs").fetchall()) == 1
+
+
+def test_two_pages_of_a_search_saved_in_the_same_second_are_both_stored(empty_database, tmp_path):
+    import_on(tmp_path, 28, results_page("beats", ("Auriculares Uno", "100")))
+    import_on(tmp_path, 28, results_page("beats", ("Auriculares Dos", "200")))
+
+    assert len(connect(empty_database).execute("SELECT * FROM runs").fetchall()) == 2
+
+
+def test_a_search_page_never_reports_a_product_as_gone(empty_database, tmp_path, capsys):
+    first = results_page("beats", ("Auriculares Uno", "100"))
+    second = results_page("beats", ("Auriculares Dos", "200"))
+
+    import_on(tmp_path, 1, first)
+    import_on(tmp_path, 2, second)
+    assert changed(capsys) == [["new", "Auriculares Dos"]]
+
+    # Back to page 1: its products were seen before, so they are not new either.
+    import_on(tmp_path, 3, first)
+    assert changed(capsys) == []
+
+
+def test_a_product_no_earlier_page_of_the_search_had_is_new(empty_database, tmp_path, capsys):
+    import_on(tmp_path, 1, results_page("beats", ("Auriculares Uno", "100")))
+
+    import_on(
+        tmp_path,
+        2,
+        results_page("beats", ("Auriculares Uno", "100"), ("Auriculares Tres", "300")),
+    )
+
+    assert changed(capsys) == [["new", "Auriculares Tres"]]
 
 
 def test_a_search_page_sorted_above_its_result_count_is_skipped(empty_database, tmp_path, caplog):

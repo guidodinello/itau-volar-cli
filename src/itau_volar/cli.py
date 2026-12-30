@@ -13,10 +13,11 @@ from logger import get_logger, init_logging
 
 from . import ml, tienda, volar
 from .db import (
-    CHANGES_SQL,
     SYNCABLE_SOURCES,
     Product,
     Source,
+    already_recorded,
+    changes_between,
     connect,
     db_path,
     fold,
@@ -192,6 +193,9 @@ def _import(args: argparse.Namespace) -> int:
             for item in page.listings
         ]
         saved_at = datetime.fromtimestamp(path.stat().st_mtime, UTC)
+        if already_recorded(connection, Source.ML, page.scope, products, saved_at):
+            log.info("%s: already imported (%s)", path.name, page.scope)
+            continue
         record_run(connection, Source.ML, page.scope, products, at=saved_at)
         log.info("%s: stored %d products (%s)", path.name, len(products), page.scope)
     return _EXIT_ERROR if failed else 0
@@ -261,11 +265,7 @@ def _changes(args: argparse.Namespace) -> int:
         return 1
     previous, newest = runs
     log.info("%s: %s -> %s", newest["scope"], previous["started_at"], newest["started_at"])
-    rows = connection.execute(
-        CHANGES_SQL,
-        {"old": previous["run_id"], "new": newest["run_id"], "source": args.source},
-    ).fetchall()
-    _print_table(rows)
+    _print_table(changes_between(connection, previous, newest))
     return 0
 
 

@@ -53,7 +53,12 @@ sync ends the command before Volar.
 Mercado Libre refuses plain HTTP clients, so `volar` never requests it. Open the page in
 Firefox (the [Firefox MCP](https://github.com/mozilla/firefox-mcp) works: `get_page_text`
 with `saveTo` writes the visible text to `~/.firefox-mcp/output/`), then import the files.
-Each file becomes one run, dated by the file's modification time.
+Each file becomes one run, dated by the file's modification time. Files can be imported in any
+order: an older page adds history without replacing current prices. A page already imported (same
+search or publication, date and prices) is not stored twice.
+
+A saved page shows only part of a search, so `changes ml` never reports a product as gone, and
+reports it as new only if no earlier import of that search had it.
 
 - **Search pages** (`listado.mercadolibre.com.uy/<query>`) give one row per result card: title,
   seller, current price. The text has no item links, ids or condition, so a row's id is a hash

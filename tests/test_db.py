@@ -2,7 +2,15 @@ from datetime import UTC, datetime
 
 import pytest
 
-from itau_volar.db import CHANGES_SQL, Product, Source, connect, fold, last_two_runs, record_run
+from itau_volar.db import (
+    Product,
+    Source,
+    changes_between,
+    connect,
+    fold,
+    last_two_runs,
+    record_run,
+)
 
 
 @pytest.fixture
@@ -19,10 +27,7 @@ def tienda_product(pid: int, price: float, *, in_stock: bool = True) -> Product:
 
 
 def changes(connection, source=Source.TIENDA) -> set[tuple]:
-    previous, newest = last_two_runs(connection, source)
-    rows = connection.execute(
-        CHANGES_SQL, {"old": previous["run_id"], "new": newest["run_id"], "source": source}
-    )
+    rows = changes_between(connection, *last_two_runs(connection, source))
     return {(row["change"], row["id"], row["before"], row["after"]) for row in rows}
 
 
