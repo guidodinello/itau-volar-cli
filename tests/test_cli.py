@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 import pytest
 
 from itau_volar import cli
-from itau_volar.db import Product, Source, connect, record_run
+from itau_volar.db import Product, Source, connect, db_path, record_run
 
 from .ml_pages import OFFICIAL_STORE_LISTING, SEARCH_PAGE, SNAPSHOT, results_page
 from .pages import gx_page
@@ -46,7 +46,6 @@ def test_search_json_prints_the_matching_products_as_data(database, capsys):
 
     products = json.loads(capsys.readouterr().out)
     assert exit_code == 0
-    assert products[0]["in_stock"] is True  # a JSON boolean, not SQLite's 1
     assert products == [
         {
             "source": "tienda",
@@ -57,7 +56,7 @@ def test_search_json_prints_the_matching_products_as_data(database, capsys):
             "price": 69.0,
             "miles": 2760,
             "price_with_miles": 35.0,
-            "in_stock": True,
+            "in_stock": None,  # Tienda Volar does not report stock
             "badges": None,
             "seller": None,
             "condition": None,
@@ -65,6 +64,65 @@ def test_search_json_prints_the_matching_products_as_data(database, capsys):
             "last_seen": "2026-11-20T14:30:00+00:00",
         }
     ]
+
+
+def record_vouchers() -> None:
+    connection = connect(db_path())
+    record_run(
+        connection,
+        Source.VOLAR,
+        "catalog",
+        [
+            Product(source=Source.VOLAR, id=10, name="Voucher cine", miles=500),
+            Product(source=Source.VOLAR, id=11, name="Voucher cena", miles=900, in_stock=False),
+        ],
+    )
+    connection.close()
+
+
+def test_search_shows_stock_only_for_the_source_that_reports_it(database, capsys):
+    record_vouchers()
+
+    cli.main(["search", "--json"])
+    stock = {p["id"]: p["in_stock"] for p in json.loads(capsys.readouterr().out)}
+    assert stock == {1: None, 2: None, 10: True, 11: False}
+
+    cli.main(["search"])
+    header, *lines = capsys.readouterr().out.splitlines()[:-1]
+    start = header.index("stock")
+    cells = {line.split()[1]: line[start : start + len("stock")].strip() for line in lines}
+    assert cells == {"1": "", "2": "", "10": "in", "11": "out"}
+
+
+def test_changes_says_how_many_products_it_could_not_check(database, capsys, caplog):
+    connection = connect(db_path())
+    connection.execute("UPDATE observations SET currency = NULL")  # as a run saved before
+    connection.commit()
+    record_run(
+        connection,
+        Source.TIENDA,
+        "category:257",
+        [
+            Product(source=Source.TIENDA, id=1, name="Auriculares", currency="U$S", price=60.0),
+            Product(source=Source.TIENDA, id=2, name="Parlante", currency="U$S", price=49.0),
+        ],
+    )
+    connection.close()
+
+    assert cli.main(["changes", "tienda"]) == 0
+
+    header, row, count = capsys.readouterr().out.splitlines()
+    assert header.split() == ["change", "id", "name", "before", "before_in", "after", "after_in"]
+    assert row.split() == ["not", "comparable", "1", "Auriculares"] + [
+        "69",
+        "?",
+        "60",
+        "U$S",
+    ]
+    assert count == "(1 rows)"
+    assert "1 products have the same number in both runs" in caplog.text
+    assert "the currency is missing in at least one run" in caplog.text
+    assert "from now on" not in caplog.text
 
 
 def test_search_matches_words_ignoring_accents_and_case(database, capsys):
@@ -229,6 +287,21 @@ def test_importing_the_same_page_twice_stores_it_once(empty_database, tmp_path, 
 
     assert "already imported" in caplog.text
     assert len(connect(empty_database).execute("SELECT * FROM runs").fetchall()) == 1
+
+
+def test_a_page_imported_before_the_currency_was_saved_is_not_stored_again(
+    empty_database, tmp_path, caplog
+):
+    caplog.set_level(logging.INFO)
+    import_on(tmp_path, 28, OFFICIAL_STORE_LISTING)
+    connection = connect(empty_database)
+    connection.execute("UPDATE observations SET currency = NULL")
+    connection.commit()
+
+    import_on(tmp_path, 28, OFFICIAL_STORE_LISTING)
+
+    assert "already imported" in caplog.text
+    assert len(connection.execute("SELECT * FROM runs").fetchall()) == 1
 
 
 def test_two_pages_of_a_search_saved_in_the_same_second_are_both_stored(empty_database, tmp_path):

@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `volar import ml` stores Mercado Libre search and listing pages saved as text (for example
   by the Firefox MCP), so their prices can be queried next to Tienda Volar's. Products gain
   `seller` and `condition` columns; existing databases get them on first use.
+- Each observation keeps the currency of its price. Existing databases get the column on first
+  use, after being copied to `volar.db.before-update-<UTC time>`; older rows stay unknown.
 
 ### Changed
 - `volar sync` only offers the sources it can download (`tienda`, `volar`).
@@ -26,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `volar search` shows `last_seen`.
 - `volar changes ml` never reports "gone", and reports "new" only if no earlier import of that
   search had the product.
+- `volar changes` shows the unit on each side (`before_in`, `after_in`).
+- `search` and `changes` only use stock for `volar`; `search --json` gives `in_stock: null` for
+  `tienda` and `ml`.
 
 ### Fixed
 - A missing field or an unexpected price format is now an error instead of an empty or wrong
@@ -36,3 +41,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compares runs by date instead of import order.
 - Importing the same page twice stores it once, and `changes ml` does not compare a page with
   copies of itself that an earlier version stored.
+- `volar changes` no longer calls a change of currency, of cash to miles or to no price
+  "cheaper" or "pricier": it says "not comparable". The same goes for Tienda Volar miles without
+  a cash price, which are only part of a miles + cash split.

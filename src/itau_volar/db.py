@@ -7,10 +7,15 @@ import json
 import os
 import sqlite3
 import unicodedata
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+
+from logger import get_logger
+
+log = get_logger("volar")
 
 DB_PATH_ENV = "VOLAR_DB"
 DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "itau-volar" / "volar.db"
@@ -25,6 +30,15 @@ class Source(StrEnum):
 # A sync stores a run only when it read its whole scope, so only these sources can tell that
 # a product is gone. A saved Mercado Libre page shows part of a search.
 SYNCABLE_SOURCES = (Source.TIENDA, Source.VOLAR)
+
+# What `sync` and `import` store says whether a product is in stock only for these sources. The
+# Tienda Volar list has no stock (`volar show` reads it from the live page). The others store the
+# column's default, which `search` and `changes` ignore.
+STOCK_SOURCES = (Source.VOLAR,)
+
+# Sources whose miles are the whole price, so two amounts can be ranked. On a Tienda Volar card
+# they are one part of a miles + cash split.
+MILES_PRICE_SOURCES = (Source.VOLAR,)
 
 
 _SCHEMA = """
@@ -60,13 +74,17 @@ CREATE TABLE IF NOT EXISTS observations (
     price REAL,
     miles INTEGER,
     in_stock INTEGER NOT NULL,
+    currency TEXT,           -- of `price` in this run; NULL means unknown
     PRIMARY KEY (run_id, source, id)
 );
 """
 
 # Columns added after the first release: `CREATE TABLE IF NOT EXISTS` skips existing
 # databases, so these get added with ALTER TABLE when missing.
-_ADDED_PRODUCT_COLUMNS = {"seller": "TEXT", "condition": "TEXT"}
+_ADDED_COLUMNS = {
+    "products": {"seller": "TEXT", "condition": "TEXT"},
+    "observations": {"currency": "TEXT"},
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,20 +117,62 @@ def fold(text: str | None) -> str:
 def connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path)
-    connection.row_factory = sqlite3.Row
-    connection.create_function("fold", 1, fold, deterministic=True)
-    connection.executescript(_SCHEMA)
-    existing = {row["name"] for row in connection.execute("PRAGMA table_info(products)")}
-    for column, kind in _ADDED_PRODUCT_COLUMNS.items():
-        if column not in existing:
-            connection.execute(f"ALTER TABLE products ADD COLUMN {column} {kind}")
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.create_function("fold", 1, fold, deterministic=True)
+        connection.executescript(_SCHEMA)
+        if _missing_columns(connection):
+            _add_columns(connection, path)
+    except BaseException:
+        connection.close()  # releases the write lock a failed update may hold
+        raise
     return connection
+
+
+def _missing_columns(connection: sqlite3.Connection) -> list[tuple[str, str, str]]:
+    missing = []
+    for table, columns in _ADDED_COLUMNS.items():
+        existing = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+        missing += [(table, name, kind) for name, kind in columns.items() if name not in existing]
+    return missing
+
+
+def _add_columns(connection: sqlite3.Connection, path: Path) -> None:
+    """Update an existing database in one transaction, after copying it."""
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        # Again, now holding the write lock: another command may have just done it.
+        missing = _missing_columns(connection)
+        if not missing:
+            return
+        _copy_database(path)
+        for table, column, kind in missing:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+
+
+def _copy_database(path: Path) -> None:
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+    copy = path.with_name(f"{path.name}.before-update-{stamp}")
+    partial = copy.with_name(f"{copy.name}.partial")
+    try:
+        with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(partial)) as target:
+            source.backup(target)
+        partial.rename(copy)
+    except OSError as error:
+        raise sqlite3.OperationalError(
+            f"could not copy the database before updating it: {error}"
+        ) from error
+    finally:
+        partial.unlink(missing_ok=True)  # already gone when the copy worked
+    log.info("copied the database to %s before updating it", copy)
 
 
 def _timestamp(at: datetime) -> str:
     return at.isoformat(timespec="seconds")
 
 
+# Whether two runs are one import is decided without the currency, here and in
+# `already_recorded`: a page imported before it was saved must still match its own rows.
 def _observations(connection: sqlite3.Connection, run_id: int) -> set[tuple]:
     rows = connection.execute(
         "SELECT id, price, miles, in_stock FROM observations WHERE run_id = ?", (run_id,)
@@ -146,7 +206,10 @@ def already_recorded(
     products: list[Product],
     at: datetime,
 ) -> bool:
-    """Whether a run with this date and exactly these observations is stored."""
+    """Whether a run with this date and these observations is stored.
+
+    The currency isn't compared.
+    """
     observations = {(p.id, p.price, p.miles, p.in_stock) for p in products}
     return bool(_same_import_ids(connection, source, scope, _timestamp(at), observations))
 
@@ -215,9 +278,9 @@ def record_run(
                 (now, p.category, p.condition, p.source, p.id),
             )
             connection.execute(
-                "INSERT INTO observations (run_id, source, id, price, miles, in_stock) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (run_id, p.source, p.id, p.price, p.miles, p.in_stock),
+                "INSERT INTO observations (run_id, source, id, price, miles, in_stock, currency) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (run_id, p.source, p.id, p.price, p.miles, p.in_stock, p.currency),
             )
     if run_id is None:
         raise RuntimeError("sqlite did not return a run id")
@@ -237,7 +300,41 @@ def _copies_of(connection: sqlite3.Connection, run: sqlite3.Row) -> str:
     )
 
 
-def last_two_runs(
+@dataclass(frozen=True, slots=True)
+class Changes:
+    """What differs between the newest run of a source and the previous one of its scope."""
+
+    previous: sqlite3.Row
+    newest: sqlite3.Row
+    rows: list[sqlite3.Row]
+    unchecked: int  # same number in both runs, but at least one did not save the currency
+
+
+def changes(connection: sqlite3.Connection, source: Source) -> Changes | None:
+    """What changed for `source`, or None when there are no two runs to compare."""
+    runs = _last_two_runs(connection, source)
+    if runs is None:
+        return None
+    previous, newest = runs
+    compared = connection.execute(
+        _CHANGES_SQL,
+        {
+            "old": previous["run_id"],
+            "new": newest["run_id"],
+            "source": newest["source"],
+            "scope": newest["scope"],
+            "started_at": newest["started_at"],
+            "complete": newest["source"] in SYNCABLE_SOURCES,
+            "stock": newest["source"] in STOCK_SOURCES,
+            "miles_are_price": newest["source"] in MILES_PRICE_SOURCES,
+            "copies": _copies_of(connection, newest),
+        },
+    ).fetchall()
+    rows = [row for row in compared if row["change"] != _UNCHECKED]
+    return Changes(previous, newest, rows, unchecked=len(compared) - len(rows))
+
+
+def _last_two_runs(
     connection: sqlite3.Connection, source: Source
 ) -> tuple[sqlite3.Row, sqlite3.Row] | None:
     """The newest run of `source` and the previous run with the same scope.
@@ -265,51 +362,61 @@ def last_two_runs(
     return None if previous is None else (previous, newest)
 
 
-def changes_between(
-    connection: sqlite3.Connection, previous: sqlite3.Row, newest: sqlite3.Row
-) -> list[sqlite3.Row]:
-    """What differs between two runs of one scope, as returned by `last_two_runs`."""
-    return connection.execute(
-        _CHANGES_SQL,
-        {
-            "old": previous["run_id"],
-            "new": newest["run_id"],
-            "source": newest["source"],
-            "scope": newest["scope"],
-            "started_at": newest["started_at"],
-            "complete": newest["source"] in SYNCABLE_SOURCES,
-            "copies": _copies_of(connection, newest),
-        },
-    ).fetchall()
+_UNCHECKED = "unchecked"
 
-
+# Each run is compared by its cash price in its currency or, only without a cash price, by its
+# miles. Only the same unit is ranked, and miles only where they are the whole price; an unknown
+# currency matches nothing, not even another unknown one. A NULL `change` is nothing to report.
+#
 # A partial run proves nothing by leaving a product out: no 'gone', and 'new' only when no
 # earlier run of the scope had it.
-_CHANGES_SQL = """
-SELECT CASE
-         WHEN old.id IS NULL THEN 'new'
-         WHEN new.id IS NULL THEN 'gone'
-         WHEN new.in_stock AND NOT old.in_stock THEN 'restocked'
-         WHEN old.in_stock AND NOT new.in_stock THEN 'out of stock'
-         WHEN COALESCE(new.price, new.miles) < COALESCE(old.price, old.miles) THEN 'cheaper'
-         ELSE 'pricier'
-       END AS change,
-       p.id, p.name,
-       COALESCE(old.price, old.miles) AS before,
-       COALESCE(new.price, new.miles) AS after
-FROM products p
-LEFT JOIN observations old ON old.source = p.source AND old.id = p.id AND old.run_id = :old
-LEFT JOIN observations new ON new.source = p.source AND new.id = p.id AND new.run_id = :new
-WHERE p.source = :source
-  AND (old.id IS NOT NULL OR new.id IS NOT NULL)
-  AND (old.id IS NULL OR new.id IS NULL
-       OR old.in_stock != new.in_stock
-       OR COALESCE(old.price, old.miles, -1) != COALESCE(new.price, new.miles, -1))
-  AND (:complete OR new.id IS NOT NULL)
-  AND (:complete OR old.id IS NOT NULL OR NOT EXISTS (
-        SELECT 1 FROM observations seen JOIN runs ON runs.run_id = seen.run_id
-        WHERE seen.source = p.source AND seen.id = p.id AND runs.scope = :scope
-          AND (runs.started_at, runs.run_id) < (:started_at, :new)
-          AND runs.run_id NOT IN (SELECT value FROM json_each(:copies))))
-ORDER BY change, p.name
+_CHANGES_SQL = f"""
+WITH sides AS (
+  SELECT p.id, p.name,
+         old.id IS NOT NULL AS was_listed, new.id IS NOT NULL AS is_listed,
+         old.in_stock AS was_in_stock, new.in_stock AS is_in_stock,
+         old.price IS NOT NULL AS was_cash, new.price IS NOT NULL AS is_cash,
+         old.currency AS old_currency, new.currency AS new_currency,
+         CAST(COALESCE(old.price, old.miles) AS REAL) AS before,
+         CAST(COALESCE(new.price, new.miles) AS REAL) AS after
+  FROM products p
+  LEFT JOIN observations old ON old.source = p.source AND old.id = p.id AND old.run_id = :old
+  LEFT JOIN observations new ON new.source = p.source AND new.id = p.id AND new.run_id = :new
+  WHERE p.source = :source
+    AND (old.id IS NOT NULL OR new.id IS NOT NULL)
+    AND (:complete OR new.id IS NOT NULL)
+    AND (:complete OR old.id IS NOT NULL OR NOT EXISTS (
+          SELECT 1 FROM observations seen JOIN runs ON runs.run_id = seen.run_id
+          WHERE seen.source = p.source AND seen.id = p.id AND runs.scope = :scope
+            AND (runs.started_at, runs.run_id) < (:started_at, :new)
+            AND runs.run_id NOT IN (SELECT value FROM json_each(:copies))))
+),
+compared AS (
+  SELECT *,
+         CASE
+           WHEN NOT was_listed THEN 'new'
+           WHEN NOT is_listed THEN 'gone'
+           WHEN :stock AND is_in_stock AND NOT was_in_stock THEN 'restocked'
+           WHEN :stock AND was_in_stock AND NOT is_in_stock THEN 'out of stock'
+           WHEN before IS NULL AND after IS NULL THEN NULL
+           WHEN was_cash AND is_cash AND old_currency = new_currency
+             OR NOT was_cash AND NOT is_cash AND before IS NOT NULL AND after IS NOT NULL
+               AND (:miles_are_price OR before = after)
+             THEN CASE WHEN after < before THEN 'cheaper' WHEN after > before THEN 'pricier' END
+           WHEN was_cash AND is_cash AND before = after
+             AND (old_currency IS NULL OR new_currency IS NULL) THEN '{_UNCHECKED}'
+           ELSE 'not comparable'
+         END AS change
+  FROM sides
+)
+SELECT change, id, name,
+       before,
+       CASE WHEN was_cash THEN COALESCE(old_currency, '?')
+            WHEN before IS NOT NULL THEN 'miles' END AS before_in,
+       after,
+       CASE WHEN is_cash THEN COALESCE(new_currency, '?')
+            WHEN after IS NOT NULL THEN 'miles' END AS after_in
+FROM compared
+WHERE change IS NOT NULL
+ORDER BY change, name
 """
