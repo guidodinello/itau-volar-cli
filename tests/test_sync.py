@@ -159,6 +159,20 @@ def test_a_volar_catalog_that_cannot_be_read_stores_nothing(database, web, caplo
     assert_nothing_stored(database, caplog, SYNC_VOLAR, 1, "could not read the page")
 
 
+def test_each_observation_keeps_the_currency_the_site_gave(database, web):
+    symbols = ["U$S", "", "  ", " UYU "]
+    products = [
+        raw_product(pid, CurrencySymbol=symbol, Price="75") for pid, symbol in enumerate(symbols, 1)
+    ]
+    shop(web, search_page(products, total=len(products)))
+
+    assert cli.main(SYNC_TIENDA) == 0
+
+    for table in ("observations", "products"):
+        rows = connect(database).execute(f"SELECT currency FROM {table} ORDER BY id")
+        assert [row["currency"] for row in rows] == ["U$S", None, None, "UYU"]
+
+
 @pytest.mark.parametrize("empty", [None, ""])
 def test_a_price_that_is_present_but_empty_means_no_price(database, web, empty):
     shop(web, search_page([raw_product(1, Price=empty)], total=1))

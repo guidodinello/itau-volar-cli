@@ -20,7 +20,7 @@ uv run volar sync                  # Tecnología (category 257) + the Volar cata
 uv run volar sync tienda --category 0   # whole Tienda Volar store
 uv run volar search auriculares jbl --max-price 150
 uv run volar show 1595883          # live product page: brand, specs, stock, max miles
-uv run volar changes tienda        # new / gone / cheaper / pricier since the previous sync
+uv run volar changes tienda        # what changed since the previous sync
 uv run volar sql "SELECT name, price FROM products WHERE source = 'tienda' ORDER BY price LIMIT 5"
 uv run volar import ml ~/.firefox-mcp/output/page-text-*.txt   # Mercado Libre pages, see below
 ```
@@ -33,7 +33,27 @@ Exit codes: `0` ok, `1` error (network, HTTP error, unreadable or incomplete ans
 
 The database lives at `~/.local/share/itau-volar/volar.db` (override with `VOLAR_DB`).
 Tables: `products` (current state), `runs`, `observations` (one row per product per sync).
+When a new version needs to change an existing database, it first copies it to
+`volar.db.before-update-<UTC time>` in the same folder.
 `search` and `sql` match accents loosely through the `fold()` SQL function.
+
+## What `changes` reports
+
+It compares each product's cash price or, only when it has no cash price, its miles.
+
+| Change | Meaning |
+| --- | --- |
+| `new`, `gone` | The product is in only one of the two runs. |
+| `restocked`, `out of stock` | `volar` only: the other sources don't report stock. |
+| `cheaper`, `pricier` | Both runs have the price in the same currency, or both in miles. |
+| `not comparable` | Anything else: another currency, cash on one side and miles on the other, no price on one side, or a currency that wasn't saved (shown as `?`). |
+
+Runs saved by an earlier version have no currency, and it is never guessed. When a price has the
+same number in both runs and at least one currency is missing, the product is not listed; a line
+on stderr says how many there are.
+
+For `tienda` and `ml`, `search` leaves the stock blank (`null` with `--json`). In `sql`, their
+`in_stock` column is always 1 and means nothing.
 
 ## When a sync is refused
 

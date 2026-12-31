@@ -13,15 +13,15 @@ from logger import get_logger, init_logging
 
 from . import ml, tienda, volar
 from .db import (
+    STOCK_SOURCES,
     SYNCABLE_SOURCES,
     Product,
     Source,
     already_recorded,
-    changes_between,
+    changes,
     connect,
     db_path,
     fold,
-    last_two_runs,
     record_run,
 )
 from .errors import IncompleteError, RefusedError, SourceError, UnreadableError
@@ -38,9 +38,11 @@ _BLOCKED_HINT = (
     "Wait a while, raise --delay, or check whether a VPN is on."
 )
 
-_TABLE_COLUMNS = """source, id, name, currency AS cur, price, miles,
-    price_with_miles AS cash_left, CASE WHEN in_stock THEN '' ELSE 'out' END AS stock, badges,
-    seller, date(last_seen) AS last_seen"""
+_REPORTS_STOCK = f"source IN ({', '.join(f"'{source}'" for source in STOCK_SOURCES)})"
+_TABLE_COLUMNS = f"""source, id, name, currency AS cur, price, miles,
+    price_with_miles AS cash_left,
+    CASE WHEN NOT {_REPORTS_STOCK} THEN '' WHEN in_stock THEN 'in' ELSE 'out' END AS stock,
+    badges, seller, date(last_seen) AS last_seen"""
 _JSON_COLUMNS = (
     "source, id, name, category, currency, price, miles, price_with_miles, in_stock, badges, "
     "seller, condition, url, last_seen"
@@ -143,7 +145,7 @@ def _tienda_products(client: Client, category: int) -> list[Product]:
             id=item.id,
             name=item.name,
             url=item.url,
-            currency=item.currency,
+            currency=item.currency.strip() or None,  # blank is unknown, not a currency
             price=item.price,
             miles=item.card_miles,
             price_with_miles=item.price_with_card_miles,
@@ -228,7 +230,13 @@ def _search(args: argparse.Namespace) -> int:
         .fetchall()
     )
     if args.json:
-        _print_json([dict(row) | {"in_stock": bool(row["in_stock"])} for row in rows])
+        _print_json(
+            [
+                dict(row)
+                | {"in_stock": bool(row["in_stock"]) if row["source"] in STOCK_SOURCES else None}
+                for row in rows
+            ]
+        )
     else:
         _print_table(rows)
     return 0
@@ -258,14 +266,23 @@ def _show(args: argparse.Namespace) -> int:
 
 
 def _changes(args: argparse.Namespace) -> int:
-    connection = connect(db_path())
-    runs = last_two_runs(connection, args.source)
-    if runs is None:
+    found = changes(connect(db_path()), args.source)
+    if found is None:
         log.error("need two syncs of '%s' with the same scope to compare", args.source)
         return 1
-    previous, newest = runs
-    log.info("%s: %s -> %s", newest["scope"], previous["started_at"], newest["started_at"])
-    _print_table(changes_between(connection, previous, newest))
+    log.info(
+        "%s: %s -> %s",
+        found.newest["scope"],
+        found.previous["started_at"],
+        found.newest["started_at"],
+    )
+    _print_table(found.rows)
+    if found.unchecked:
+        log.warning(
+            "%d products have the same number in both runs, but at least one run did not save "
+            "the currency, so a change can't be ruled out. Runs saved from now on keep it.",
+            found.unchecked,
+        )
     return 0
 
 
