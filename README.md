@@ -44,9 +44,9 @@ It compares each product's cash price or, only when it has no cash price, its mi
 | Change | Meaning |
 | --- | --- |
 | `new`, `gone` | The product is in only one of the two runs. |
-| `restocked`, `out of stock` | `volar` only: the other sources don't report stock. |
-| `cheaper`, `pricier` | Both runs have the price in the same currency, or both in miles. |
-| `not comparable` | Anything else: another currency, cash on one side and miles on the other, no price on one side, or a currency that wasn't saved (shown as `?`). |
+| `restocked`, `out of stock` | `volar` only. The Tienda Volar list that `sync` stores has no stock (`volar show` reads it from the live page), and neither do saved Mercado Libre pages. |
+| `cheaper`, `pricier` | Both runs have the price in the same currency, or, for `volar`, both in miles. |
+| `not comparable` | Anything else: another currency, cash on one side and miles on the other, no price on one side, a currency that wasn't saved (shown as `?`), or different `tienda` miles without a cash price (they are only part of a miles + cash split). |
 
 Runs saved by an earlier version have no currency, and it is never guessed. When a price has the
 same number in both runs and at least one currency is missing, the product is not listed; a line

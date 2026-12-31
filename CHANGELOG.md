@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `volar changes ml` never reports "gone", and reports "new" only if no earlier import of that
   search had the product.
 - `volar changes` shows the unit on each side (`before_in`, `after_in`).
-- Stock is only shown and compared for `volar`; `search --json` gives `in_stock: null` for
+- `search` and `changes` only use stock for `volar`; `search --json` gives `in_stock: null` for
   `tienda` and `ml`.
 
 ### Fixed
@@ -42,4 +42,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Importing the same page twice stores it once, and `changes ml` does not compare a page with
   copies of itself that an earlier version stored.
 - `volar changes` no longer calls a change of currency, of cash to miles or to no price
-  "cheaper" or "pricier": it says "not comparable".
+  "cheaper" or "pricier": it says "not comparable". The same goes for Tienda Volar miles without
+  a cash price, which are only part of a miles + cash split.

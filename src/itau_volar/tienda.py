@@ -95,6 +95,18 @@ def parse_amount(text: object) -> float | None:
     return float(f"{whole.replace('.', '')}.{cents or 0}")
 
 
+def _currency(value: object) -> str:
+    """The currency symbol, trimmed; '' when the page gives none.
+
+    Raises `ValueError` on anything but text: the layout changed.
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"unexpected currency symbol: {value!r}")
+    return value.strip()
+
+
 def search_url(*, text: str = "", category: int = ALL_CATEGORIES, page: int = 0) -> str:
     query = quote(text) if text else "*%3A*"
     return f"{BASE}/busqueda?0,0,{query},{category},0,0,,,false,,,,{page}"
@@ -126,7 +138,7 @@ def _listing(raw: dict[str, Any], page: str, urls: dict[int, str]) -> Listing:
         code=str(raw.get("Code", "")),
         name=name,
         url=urls.get(pid, product_url(pid)),
-        currency=raw["CurrencySymbol"] or "",
+        currency=_currency(raw["CurrencySymbol"]),
         price=parse_amount(raw["Price"]),
         card_miles=_to_int(parse_amount(raw["Points"])),
         price_with_card_miles=parse_amount(raw["PriceAndPoints"]),
@@ -184,7 +196,7 @@ def parse_detail(page: str, url: str) -> Detail:
             name=info["Name"],
             brand=info.get("Brand") or attributes.get("Marca"),
             barcode=info.get("ProductBarCode") or None,
-            currency=info["StandardPriceCurrencySymbol"] or "",
+            currency=_currency(info["StandardPriceCurrencySymbol"]),
             price=parse_amount(info["StandardPrice"]),
             mile_value=float(info["SellPointValue"]) if info.get("SellPointValue") else None,
             max_miles=_max_miles(state),

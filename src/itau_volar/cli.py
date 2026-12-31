@@ -145,7 +145,7 @@ def _tienda_products(client: Client, category: int) -> list[Product]:
             id=item.id,
             name=item.name,
             url=item.url,
-            currency=item.currency.strip() or None,  # blank is unknown, not a currency
+            currency=item.currency or None,  # blank is unknown, not a currency
             price=item.price,
             miles=item.card_miles,
             price_with_miles=item.price_with_card_miles,
@@ -279,8 +279,8 @@ def _changes(args: argparse.Namespace) -> int:
     _print_table(found.rows)
     if found.unchecked:
         log.warning(
-            "%d products have the same number in both runs, but at least one run did not save "
-            "the currency, so a change can't be ruled out. Runs saved from now on keep it.",
+            "%d products have the same number in both runs, but the currency is missing in at "
+            "least one run, so a change can't be ruled out.",
             found.unchecked,
         )
     return 0

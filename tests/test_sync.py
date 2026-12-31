@@ -114,6 +114,9 @@ def test_a_volar_catalog_that_misses_products_stores_nothing(database, web, capl
         pytest.param(
             "<input name=\"GXState\" value='{not json' />", id="the-page-state-is-not-json"
         ),
+        pytest.param(
+            search_page([raw_product(1, CurrencySymbol=7)], total=1), id="currency-not-text"
+        ),
         *(
             pytest.param(search_page([without(raw_product(1), field)], total=1), id=f"no-{field}")
             for field in [

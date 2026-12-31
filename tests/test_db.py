@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -155,11 +156,12 @@ def after_two_syncs(connection, before: Product, after: Product):
             ("pricier", 100, "$", 120, "$"),
             id="same-currency-pricier",
         ),
+        # The card's split: 3,000 miles + U$S 35, then 2,000 miles + U$S 60. The cash part rose.
         pytest.param(
-            tienda_product(1, None, miles=2000),
-            tienda_product(1, None, miles=2500),
-            ("pricier", 2000, "miles", 2500, "miles"),
-            id="miles-pricier",
+            replace(tienda_product(1, None, miles=3000), price_with_miles=35),
+            replace(tienda_product(1, None, miles=2000), price_with_miles=60),
+            ("not comparable", 3000, "miles", 2000, "miles"),
+            id="tienda-card-split-miles",
         ),
     ],
 )
@@ -175,6 +177,11 @@ def test_only_prices_in_the_same_unit_are_ranked(connection, before, after, expe
     [
         pytest.param(tienda_product(1, None), tienda_product(1, None), id="never-priced"),
         pytest.param(tienda_product(1, 100), tienda_product(1, 100), id="same-price"),
+        pytest.param(
+            tienda_product(1, None, miles=3000),
+            tienda_product(1, None, miles=3000),
+            id="same-card-split-miles",
+        ),
         pytest.param(
             tienda_product(1, 100, miles=2000),
             tienda_product(1, 100, miles=1000),

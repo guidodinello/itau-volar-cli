@@ -31,9 +31,14 @@ class Source(StrEnum):
 # a product is gone. A saved Mercado Libre page shows part of a search.
 SYNCABLE_SOURCES = (Source.TIENDA, Source.VOLAR)
 
-# Only these sources say whether a product is in stock. The others store the column's default,
-# which is never shown or compared.
+# What `sync` and `import` store says whether a product is in stock only for these sources. The
+# Tienda Volar list has no stock (`volar show` reads it from the live page). The others store the
+# column's default, which `search` and `changes` ignore.
 STOCK_SOURCES = (Source.VOLAR,)
+
+# Sources whose miles are the whole price, so two amounts can be ranked. On a Tienda Volar card
+# they are one part of a miles + cash split.
+MILES_PRICE_SOURCES = (Source.VOLAR,)
 
 
 _SCHEMA = """
@@ -201,7 +206,10 @@ def already_recorded(
     products: list[Product],
     at: datetime,
 ) -> bool:
-    """Whether a run with this date and exactly these observations is stored."""
+    """Whether a run with this date and these observations is stored.
+
+    The currency isn't compared.
+    """
     observations = {(p.id, p.price, p.miles, p.in_stock) for p in products}
     return bool(_same_import_ids(connection, source, scope, _timestamp(at), observations))
 
@@ -318,6 +326,7 @@ def changes(connection: sqlite3.Connection, source: Source) -> Changes | None:
             "started_at": newest["started_at"],
             "complete": newest["source"] in SYNCABLE_SOURCES,
             "stock": newest["source"] in STOCK_SOURCES,
+            "miles_are_price": newest["source"] in MILES_PRICE_SOURCES,
             "copies": _copies_of(connection, newest),
         },
     ).fetchall()
@@ -356,8 +365,8 @@ def _last_two_runs(
 _UNCHECKED = "unchecked"
 
 # Each run is compared by its cash price in its currency or, only without a cash price, by its
-# miles. Only the same unit is ranked; an unknown currency matches nothing, not even another
-# unknown one. A NULL `change` is nothing to report.
+# miles. Only the same unit is ranked, and miles only where they are the whole price; an unknown
+# currency matches nothing, not even another unknown one. A NULL `change` is nothing to report.
 #
 # A partial run proves nothing by leaving a product out: no 'gone', and 'new' only when no
 # earlier run of the scope had it.
@@ -392,6 +401,7 @@ compared AS (
            WHEN before IS NULL AND after IS NULL THEN NULL
            WHEN was_cash AND is_cash AND old_currency = new_currency
              OR NOT was_cash AND NOT is_cash AND before IS NOT NULL AND after IS NOT NULL
+               AND (:miles_are_price OR before = after)
              THEN CASE WHEN after < before THEN 'cheaper' WHEN after > before THEN 'pricier' END
            WHEN was_cash AND is_cash AND before = after
              AND (old_currency IS NULL OR new_currency IS NULL) THEN '{_UNCHECKED}'

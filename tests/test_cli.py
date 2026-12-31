@@ -121,6 +121,8 @@ def test_changes_says_how_many_products_it_could_not_check(database, capsys, cap
     ]
     assert count == "(1 rows)"
     assert "1 products have the same number in both runs" in caplog.text
+    assert "the currency is missing in at least one run" in caplog.text
+    assert "from now on" not in caplog.text
 
 
 def test_search_matches_words_ignoring_accents_and_case(database, capsys):
